@@ -43,13 +43,19 @@ impl Uploader {
             Err(e) => return Attempt::Retry(e.to_string()),
         };
         let status = resp.status().as_u16();
-        let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_string);
+        let header = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let (retry_after, content_type) = (header("retry-after"), header("content-type").unwrap_or_default());
         let text = resp.body_mut().read_to_string().unwrap_or_default();
-        outcome(status, retry_after.as_deref(), &text)
+        outcome(status, retry_after.as_deref(), &content_type, &text)
     }
 }
 
-fn outcome(status: u16, retry_after: Option<&str>, text: &str) -> Attempt {
+fn outcome(status: u16, retry_after: Option<&str>, content_type: &str, text: &str) -> Attempt {
+    // A web page: the address isn't the server's upload (a path after it, or a proxy's page). Its
+    // web app answers any address it doesn't know with its page and a 200, so it isn't a call taken.
+    if content_type.starts_with("text/html") || text.trim_start().starts_with('<') {
+        return Attempt::Fail(format!("HTTP {status}: a web page, not an upload's answer: set the server to the address you open Rdio Scanner with"));
+    }
     let what: String = text.trim().lines().next().unwrap_or("").chars().take(200).collect();
     // (A 202: Rdio Scanner took it for later.)
     if !(200..300).contains(&status) && (status == 401 || status == 403 || what.contains("API key")) {
@@ -113,13 +119,17 @@ mod tests {
 
     #[test]
     fn responses() {
-        assert!(matches!(outcome(200, None, "Call imported successfully."), Attempt::Done { .. }));
-        assert!(matches!(outcome(202, None, ""), Attempt::Done { .. }));
-        assert!(matches!(outcome(401, None, "Invalid API key"), Attempt::Fail(_)));
-        assert!(matches!(outcome(417, None, "Incomplete call data: no talkgroup"), Attempt::Fail(_)));
-        assert!(matches!(outcome(500, None, ""), Attempt::Retry(_)));
-        assert!(matches!(outcome(429, None, ""), Attempt::Retry(_)));
+        let text = "text/plain; charset=utf-8";
+        assert!(matches!(outcome(200, None, text, "Call imported successfully."), Attempt::Done { .. }));
+        assert!(matches!(outcome(202, None, text, ""), Attempt::Done { .. }));
+        assert!(matches!(outcome(401, None, text, "Invalid API key"), Attempt::Fail(_)));
+        assert!(matches!(outcome(417, None, text, "Incomplete call data: no talkgroup"), Attempt::Fail(_)));
+        assert!(matches!(outcome(500, None, text, ""), Attempt::Retry(_)));
+        assert!(matches!(outcome(429, None, text, ""), Attempt::Retry(_)));
         // Busy, and it said for how long: waited on.
-        assert!(matches!(outcome(503, Some("60"), ""), Attempt::Wait(_, w) if w.as_secs() == 60));
+        assert!(matches!(outcome(503, Some("60"), text, ""), Attempt::Wait(_, w) if w.as_secs() == 60));
+        // The web app's page, for an address that isn't the upload's (ThinLine Radio: a 200).
+        assert!(matches!(outcome(200, None, "text/html; charset=utf-8", "<!doctype html>"), Attempt::Fail(_)));
+        assert!(matches!(outcome(200, None, "", "\n<html>"), Attempt::Fail(_)));
     }
 }

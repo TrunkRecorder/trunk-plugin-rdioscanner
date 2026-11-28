@@ -3,12 +3,15 @@
 Uploads the calls [Trunk Recorder Pro](https://github.com/TrunkRecorder/trunk-recorder-pro)
 records to an [Rdio Scanner](https://github.com/chuot/rdio-scanner) server,
 so they can be listened to there. It does what Trunk Recorder's built-in Rdio
-Scanner uploader does.
+Scanner uploader does. It uploads to [ThinLine Radio](https://github.com/Thinline-Dynamic-Solutions/ThinLineRadio)
+too, which takes calls the same way.
 
 ## What it needs
 
 - **An Rdio Scanner server**, with an API key (from the API keys section of its
   administration page) and a system set up for each system you upload.
+  With ThinLine Radio, make the key on the **Uploads** tab of Admin → API Keys: a
+  **Site Control & Thinline Core** key is refused.
 - **Optionally, an M4A encoder.** Calls are sent as M4A when there's one, and
   as WAV when there isn't. On macOS one is built in; on Linux and Windows,
   install [ffmpeg](https://ffmpeg.org).
@@ -17,7 +20,7 @@ Scanner uploader does.
 
 | Setting | |
 |---|---|
-| **Server** | Your Rdio Scanner's web address, the one you open it with (like `http://192.168.1.20:3000`). A system can send to another (its *shared settings* on its card in Setup). |
+| **Server** | Your Rdio Scanner's web address, the one you open it with (like `http://192.168.1.20:3000`). The upload's address (`…/api/call-upload`) works too. A system can send to another (its *shared settings* on its card in Setup). |
 
 For each system:
 
@@ -53,7 +56,8 @@ If the server can't be reached, the plugin tries the call again after 10
 seconds, 1 minute, 5 minutes and 15 minutes, and shows how many calls are
 waiting. Calls still waiting when recording stops are kept, and sent when it
 starts again. A call the server refuses (a wrong API key, missing details)
-is marked failed and not tried again.
+is marked failed and not tried again, and so is one that answers with a web page:
+the server's address is wrong (a path after it, or a proxy's page).
 
 A system can have several sites. A call heard on more than one is saved once,
 from the site that heard it best, and sent once, to the system's Rdio Scanner
