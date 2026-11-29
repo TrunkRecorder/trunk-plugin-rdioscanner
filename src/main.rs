@@ -21,7 +21,7 @@ use upload::{Upload, Uploader};
 struct Config {
     /// Server
     ///
-    /// Your Rdio Scanner's web address, the one you open it with (like http://192.168.1.20:3000).
+    /// Your Rdio Scanner's (or ThinLine Radio's) web address, the one you open it with (like http://192.168.1.20:3000).
     #[schemars(url, extend("x-required" = true))]
     #[serde(alias = "rdioscannerServer")]
     server: String,
@@ -72,6 +72,14 @@ struct RdioScanner {
 /// each upload (its audio included) 1.5 s before calls start to wait.
 const UPLOAD_THREADS: usize = 4;
 
+/// The server's address, from what's set: the upload's own address, as SDRTrunk asks for
+/// it and ThinLine Radio's docs give it, is the server's too.
+fn base(server: &str) -> String {
+    let s = server.trim().trim_end_matches('/');
+    let s = ["/api/call-upload", "/api/trunk-recorder-call-upload"].iter().find_map(|p| s.strip_suffix(p)).unwrap_or(s);
+    s.trim_end_matches('/').to_string()
+}
+
 /// A server's host (`rdio.example.com:3000`), to name it by.
 fn host_of(server: &str) -> String {
     server.split_once("://").map_or(server, |(_, r)| r).split('/').next().unwrap_or("").to_string()
@@ -114,7 +122,7 @@ impl Plugin for RdioScanner {
             if node(c).is_none() && sites.is_empty() {
                 continue;
             }
-            let server = s.settings.server.trim().trim_end_matches('/').to_string();
+            let server = base(&s.settings.server);
             if server.is_empty() {
                 return Err(format!("Add the web address of the Rdio Scanner to upload {} to.", s.short_name));
             }
@@ -304,6 +312,27 @@ mod tests {
         assert_eq!(r[0].1, Outcome::Failed);
         assert!(r[0].2.contains("API key"), "{}", r[0].2);
         assert_eq!(server.requests().len(), 1);
+    }
+
+    /// The upload's own address (SDRTrunk's setting, ThinLine Radio's docs) is the server's; a web
+    /// page for an answer, as ThinLine Radio gives any address it doesn't know, isn't a call taken.
+    #[test]
+    fn the_upload_address_and_a_web_page() {
+        let (dir, server) = (testing::temp_dir("rdio"), rdio());
+        let out = testing::run::<RdioScanner>([
+            hello(&dir, &format!("{}/api/call-upload/", server.url()), json!({ "apiKey": "good", "systemId": 1 })),
+            HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
+        ]);
+        assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
+        assert_eq!(server.requests()[0].path, "/api/call-upload");
+        let web = MockServer::start(|_: &Request| (200, "<!doctype html><html></html>".into()));
+        let out = testing::run::<RdioScanner>([
+            hello(&dir, &format!("{}/scanner", web.url()), json!({ "apiKey": "good", "systemId": 1 })),
+            HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
+        ]);
+        let r = out.results();
+        assert_eq!(r[0].1, Outcome::Failed, "{r:?}");
+        assert!(r[0].2.contains("web page"), "{}", r[0].2);
     }
 
     #[test]
