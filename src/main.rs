@@ -11,7 +11,7 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use trunk_recorder_plugin::{
-    Attempt, CallQueue, ConcludedCall, Host, Manifest, Plugin, QueueOptions, Setup, System, TalkgroupFilter, Talkgroups, format, topic,
+    Attempt, CallQueue, ConcludedCall, Host, Manifest, Plugin, QueueOptions, Setup, System, TalkgroupFilter, Talkgroups, Topic, format,
 };
 
 use upload::{Upload, Uploader};
@@ -92,7 +92,7 @@ impl Plugin for RdioScanner {
     fn manifest() -> Manifest {
         Manifest {
             name: "Rdio Scanner".into(),
-            subscribe: vec![topic::CALL_CONCLUDED.into()],
+            subscribe: vec![Topic::CallConcluded],
             // Smaller uploads; WAV when there's no encoder.
             audio_formats: vec![format::M4A.into()],
             // A system can upload to another server.
@@ -206,7 +206,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use trunk_recorder_plugin::testing::{self, MockServer, Request};
-    use trunk_recorder_plugin::{EXIT_CONFIG, HostMessage, Outcome, SiteInfo, SiteRef, State, SystemInfo};
+    use trunk_recorder_plugin::{EXIT_CONFIG, HostMessage, Outcome, SiteInfo, SiteRef, State, SystemInfo, SystemKind};
 
     /// What a system can set again is one of its settings.
     #[test]
@@ -432,7 +432,7 @@ mod tests {
         h.systems.push(SystemInfo {
             index: 1,
             short_name: "sys2".into(),
-            kind: "p25".into(),
+            kind: SystemKind::P25,
             config: json!({ "apiKey": "good", "systemId": 2 }),
             settings: json!({ "server": club.url() }),
             ..Default::default()
