@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.1.12]
+
+- Built with trunk-recorder-plugin 0.19.0: needs Trunk Recorder Pro newer than v0.5.3 (use 0.1.11
+  with v0.5.3 and earlier). Uploads are unchanged.
+
 ## [0.1.10]
 
 - **Short, stable reasons for skipped and failed calls.** Trunk Recorder Pro after 0.5.1 counts a plugin's

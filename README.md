@@ -8,6 +8,8 @@ too, which takes calls the same way.
 
 ## What it needs
 
+- **Trunk Recorder Pro newer than v0.5.3.** This version is built on
+  trunk-recorder-plugin 0.19; for v0.5.3 and earlier, use rdioscanner 0.1.11.
 - **An Rdio Scanner server**, with an API key (from the API keys section of its
   administration page) and a system set up for each system you upload.
   With ThinLine Radio, make the key on the **Uploads** tab of Admin → API Keys: a
