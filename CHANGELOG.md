@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0]
+
+- **The server and API key are set once, for the copy of the plugin.** One key uploads every system
+  (Rdio Scanner can limit a key to some systems); a system no longer sets a server or key of its own.
+  To upload to another server, or with another key, add another copy of the plugin in Setup → Plugins.
+  Each system sets its **System ID**; a system without one isn't uploaded. A site can still be an
+  Rdio Scanner system of its own (its own System ID, the copy's server and key).
+- Built with trunk-recorder-plugin 0.24.0. Needs the Trunk Recorder Pro release with plugin copies,
+  which moves each system's key up to the copy (systems with different keys into copies of their own);
+  with an older Trunk Recorder Pro, use 0.1.14.
+
 ## [0.1.14]
 
 - Built with trunk-recorder-plugin 0.22.0, which tells a call's sites as its `copies`. A call heard on
