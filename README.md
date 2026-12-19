@@ -8,8 +8,8 @@ too, which takes calls the same way.
 
 ## What it needs
 
-- **Trunk Recorder Pro newer than v0.5.3.** This version is built on
-  trunk-recorder-plugin 0.19; for v0.5.3 and earlier, use rdioscanner 0.1.11.
+- **Trunk Recorder Pro with plugin copies** (built on trunk-recorder-plugin 0.24). For an older
+  Trunk Recorder Pro, use rdioscanner 0.1.14.
 - **An Rdio Scanner server**, with an API key (from the API keys section of its
   administration page) and a system set up for each system you upload.
   With ThinLine Radio, make the key on the **Uploads** tab of Admin → API Keys: a
@@ -20,24 +20,29 @@ too, which takes calls the same way.
 
 ## Settings
 
+Set once for each copy of the plugin:
+
 | Setting | |
 |---|---|
-| **Server** | Your Rdio Scanner's web address, the one you open it with (like `http://192.168.1.20:3000`). The upload's address (`…/api/call-upload`) works too. A system can send to another (its *shared settings* on its card in Setup). |
+| **Server** | Your Rdio Scanner's web address, the one you open it with (like `http://192.168.1.20:3000`). The upload's address (`…/api/call-upload`) works too. |
+| **API key** | From the API keys section of Rdio Scanner's administration page. One key uploads every system (Rdio Scanner can limit a key to some systems). |
+
+To upload to another server, or with another key, add another copy of the plugin in
+**Setup → Plugins**, with its own server, key and systems.
 
 For each system:
 
 | Setting | |
 |---|---|
-| **API key** | An Rdio Scanner API key. Leave it empty to not upload that system. |
-| **System ID** | The system's ID in Rdio Scanner. |
+| **System ID** | The system's ID in Rdio Scanner. A system without one isn't uploaded. |
 | **Talkgroups** | **Every talkgroup**, **Only some** or **All but some**. |
 | **Only these** | With **Only some**: upload these talkgroups and no others. |
 | **Except these** | With **Only some** or **All but some**: never upload these. |
 
 A system with several sites has a row for each of them on its card in Setup. A site that's a system
-of its own in Rdio Scanner gets its own **API key** and **System ID** there: every call it heard goes
-to it, and a call two such sites heard goes to both. A call only the system's other sites heard goes
-to the system's. With no API key for the whole system, only the calls a site of its own heard are
+of its own in Rdio Scanner gets its own **System ID** there (same server, same key): every call it heard
+goes to it, and a call two such sites heard goes to both. A call only the system's other sites heard goes
+to the system's. With no System ID for the whole system, only the calls a site of its own heard are
 uploaded.
 
 Talkgroups can be numbers, ranges or patterns: `1000-1099` is every talkgroup
@@ -49,7 +54,7 @@ apply (the log says so); choose the menu once to see them on the card.
 
 ## What it does with calls
 
-For each recorded call of a system with an API key, it sends Rdio Scanner the
+For each recorded call of a system with a System ID, it sends Rdio Scanner the
 call's audio and the fields Trunk Recorder sends: talkgroup and its names,
 frequency, start time, the radios heard, the talkgroups patched with it, and
 error counts. Encrypted calls are never sent.
@@ -67,8 +72,9 @@ system: one Rdio Scanner system for all the sites.
 
 ## Coming from Trunk Recorder
 
-Trunk Recorder's plugin settings can be pasted in as they are: `server`, and
-each system's `apiKey` and `systemId`; set its talkgroups with the **Talkgroups** menu.
+Trunk Recorder's plugin settings: `server`, and each system's `systemId`; set its talkgroups with
+the **Talkgroups** menu. Trunk Recorder gives each system an `apiKey`; here the key is the copy's,
+so systems with different keys go in copies of their own.
 Trunk Recorder systems that are sites of one system (`multiSite`) are one
 system here, uploaded with the first one's settings.
 

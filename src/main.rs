@@ -5,13 +5,12 @@
 mod upload;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use trunk_recorder_plugin::{
-    Attempt, CallQueue, ConcludedCall, Host, Manifest, Plugin, QueueOptions, Setup, System, TalkgroupFilter, Talkgroups, Topic, format,
+    Attempt, CallQueue, ConcludedCall, Host, Manifest, Plugin, QueueOptions, Report, Setup, System, TalkgroupFilter, Talkgroups, Topic, format,
 };
 
 use upload::{Upload, Uploader};
@@ -25,17 +24,17 @@ struct Config {
     #[schemars(url, extend("x-required" = true))]
     #[serde(alias = "rdioscannerServer")]
     server: String,
+    /// API key
+    ///
+    /// From the API keys section of Rdio Scanner's administration page.
+    #[schemars(extend("x-secret" = true, "x-required" = true))]
+    #[serde(alias = "rdioscannerApiKey")]
+    api_key: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct SystemConfig {
-    /// API key
-    ///
-    /// A key from the API keys section of Rdio Scanner's administration page. Leave it empty to not upload this system.
-    #[schemars(extend("x-secret" = true, "x-required" = true))]
-    #[serde(alias = "rdioscannerApiKey")]
-    api_key: String,
     /// System ID
     ///
     /// The system's ID in Rdio Scanner.
@@ -49,27 +48,18 @@ struct SystemConfig {
 
 /// Where a system's calls go.
 struct Target {
-    /// The server's host: the queue's lane for it.
-    host: String,
-    uploader: Arc<Uploader>,
     filter: TalkgroupFilter,
     /// The system, with its settings and its sites' ([`System::targets`]).
     system: System<Config, SystemConfig>,
-}
-
-/// A system's (or a site's) Rdio Scanner system ID and API key, when it has both.
-fn node(c: &SystemConfig) -> Option<(u32, &str)> {
-    let key = c.api_key.trim();
-    c.system_id.filter(|_| !key.is_empty()).map(|id| (id, key))
 }
 
 struct RdioScanner {
     queue: CallQueue,
 }
 
-/// Uploads worked on at once, for each server. Every system sending to the
-/// same server shares them: at 4800 calls an hour, the SDK's 2 would leave
-/// each upload (its audio included) 1.5 s before calls start to wait.
+/// Uploads worked on at once. Every system shares them: at 4800 calls an
+/// hour, the SDK's 2 would leave each upload (its audio included) 1.5 s
+/// before calls start to wait.
 const UPLOAD_THREADS: usize = 4;
 
 /// The server's address, from what's set: the upload's own address, as SDRTrunk asks for
@@ -95,71 +85,66 @@ impl Plugin for RdioScanner {
             subscribe: vec![Topic::CallConcluded],
             // Smaller uploads; WAV when there's no encoder.
             audio_formats: vec![format::M4A.into()],
-            // A system can upload to another server.
-            system_overrides: vec!["server".into()],
-            // A site that's an Rdio Scanner system of its own.
-            site_overrides: vec!["apiKey".into(), "systemId".into()],
+            // The server and its key are the copy's: another server or key is another copy.
+            // A site can be an Rdio Scanner system of its own, on the same server with the same key.
+            site_overrides: vec!["systemId".into()],
             ..trunk_recorder_plugin::manifest!()
         }
     }
 
     fn start(host: Host, setup: Setup<Config, SystemConfig>) -> Result<Self, String> {
-        // One uploader for each server (a system can name a server of its own).
-        let mut uploaders: HashMap<String, Arc<Uploader>> = HashMap::new();
+        let server = base(&setup.config.server);
+        if server.is_empty() {
+            return Err("Add the web address of the Rdio Scanner to upload to.".into());
+        }
+        if !(server.starts_with("https://") || server.starts_with("http://")) {
+            return Err(format!("The server has to be a web address (http://…), not \"{server}\""));
+        }
+        let api_key = setup.config.api_key.trim().to_string();
+        if api_key.is_empty() {
+            return Err("Add the API key from Rdio Scanner's administration page.".into());
+        }
+        let to = host_of(&server);
         let mut targets = HashMap::new();
         let has_m4a = setup.has_format(format::M4A);
         for s in setup.systems {
             let Some(c) = &s.config else { continue };
-            if !c.api_key.trim().is_empty() && c.system_id.is_none() {
-                return Err(format!("Add {}'s Rdio Scanner system ID (or clear its API key).", s.short_name));
-            }
-            for site in s.sites.iter().filter(|t| t.config.is_some()) {
-                if site.config.as_ref().and_then(node).is_none() {
-                    return Err(format!("Add the Rdio Scanner system ID and API key of {}'s site {}.", s.short_name, site.name));
-                }
-            }
-            let sites: Vec<(&str, u32)> = s.sites.iter().filter_map(|t| Some((t.name.as_str(), t.config.as_ref().and_then(node)?.0))).collect();
-            if node(c).is_none() && sites.is_empty() {
+            let sites: Vec<(&str, u32)> = s.sites.iter().filter_map(|t| Some((t.name.as_str(), t.config.as_ref()?.system_id?))).collect();
+            // No Rdio Scanner system for it: not uploaded.
+            if c.system_id.is_none() && sites.is_empty() {
                 continue;
             }
-            let server = base(&s.settings.server);
-            if server.is_empty() {
-                return Err(format!("Add the web address of the Rdio Scanner to upload {} to.", s.short_name));
-            }
-            if !(server.starts_with("https://") || server.starts_with("http://")) {
-                return Err(format!("The server has to be a web address (http://…), not \"{server}\""));
-            }
-            let uploader = uploaders.entry(server.clone()).or_insert_with(|| Arc::new(Uploader::new(&server))).clone();
             let filter = c.talkgroups.filter_for(&s.short_name)?;
             let filtered = if filter.is_empty() { String::new() } else { format!(", talkgroups: {}", filter.describe()) };
-            let to = host_of(&server);
-            match node(c) {
-                Some((id, _)) => host.info(format!("uploading {} to {to} as system {id}{filtered}", s.short_name)),
+            match c.system_id {
+                Some(id) => host.info(format!("uploading {} to {to} as system {id}{filtered}", s.short_name)),
                 None => host.info(format!("uploading {} to {to} only from its sites with an Rdio Scanner system of their own{filtered}", s.short_name)),
             }
             for (site, id) in &sites {
                 host.info(format!("uploading {}'s site {site} as system {id}", s.short_name));
             }
-            targets.insert(s.short_name.clone(), Target { host: to, uploader, filter, system: s });
+            targets.insert(s.short_name.clone(), Target { filter, system: s });
         }
         if targets.is_empty() {
-            return Err("Add an Rdio Scanner API key and system ID to the systems you want to upload.".into());
+            return Err("Add the Rdio Scanner system ID of the systems you want to upload.".into());
         }
         if !has_m4a {
             host.info("no M4A encoder: uploading WAV");
         }
-        // Each server is a lane of the queue: one that's down holds up no other.
-        // The dashboard names each by its host.
-        let targets = Arc::new(targets);
-        let lanes = targets.clone();
-        let opts = QueueOptions { threads: UPLOAD_THREADS, noun: "upload", endpoint: Some("Rdio Scanner".into()), ..QueueOptions::saved_in(&setup.data_dir) };
-        let lane = move |call: &ConcludedCall| lanes.get(&call.call.short_name).map(|t| t.host.clone()).unwrap_or_default();
+        let uploader = Uploader::new(&server);
+        // The dashboard names the server by its host.
+        let opts = QueueOptions {
+            threads: UPLOAD_THREADS,
+            noun: "upload",
+            endpoint: Some(format!("Rdio Scanner at {to}")),
+            ..QueueOptions::saved_in(&setup.data_dir)
+        };
         // A call's own details, which its reason leaves out.
         let log = host.clone();
-        let queue = CallQueue::start_by(host, opts, lane, move |call: &ConcludedCall| {
+        let queue = CallQueue::start(host, opts, move |call: &ConcludedCall| {
             // By short name, a system's identity: a call saved for a later run still finds its system.
             let Some(t) = targets.get(&call.call.short_name) else {
-                return Attempt::Skip("no Rdio Scanner API key for this system".into());
+                return Attempt::Skip("no Rdio Scanner system ID for this system".into());
             };
             if call.call.encrypted {
                 return Attempt::Skip("encrypted".into());
@@ -174,22 +159,22 @@ impl Plugin for RdioScanner {
             }
             let audio = call.files.m4a.as_ref().filter(|p| p.is_file()).unwrap_or(&call.files.wav);
             // Each Rdio Scanner system the sites that heard it send to, once.
-            let mut nodes: Vec<(u32, &str)> = Vec::new();
+            let mut ids: Vec<u32> = Vec::new();
             for d in t.system.targets(&call.call) {
-                if let Some(n) = node(d.config).filter(|n| !nodes.contains(n)) {
-                    nodes.push(n);
+                if let Some(id) = d.config.system_id.filter(|id| !ids.contains(id)) {
+                    ids.push(id);
                 }
             }
-            if nodes.is_empty() {
+            if ids.is_empty() {
                 return Attempt::Skip("none of the sites that heard it has an Rdio Scanner system".into());
             }
-            Attempt::together(nodes.into_iter().map(|(system_id, api_key)| t.uploader.upload(&Upload { system_id, api_key, call, audio })))
+            Attempt::together(ids.into_iter().map(|system_id| uploader.upload(&Upload { system_id, api_key: &api_key, call, audio })))
         });
         Ok(RdioScanner { queue })
     }
 
-    fn call_concluded(&mut self, call: ConcludedCall) {
-        self.queue.push(call);
+    fn call_concluded(&mut self, call: ConcludedCall) -> Report {
+        self.queue.push(call)
     }
 
     fn shutdown(&mut self, grace: Duration) {
@@ -208,13 +193,15 @@ mod tests {
     use trunk_recorder_plugin::testing::{self, MockServer, Request};
     use trunk_recorder_plugin::{CallCopy, EXIT_CONFIG, HostMessage, Outcome, SiteInfo, State, SystemInfo, SystemKind};
 
-    /// What a system can set again is one of its settings.
+    /// The server and its key are the copy's: no system sets them again; a site can be a system of its own.
     #[test]
-    fn a_system_can_set_its_server() {
+    fn the_server_and_key_are_the_copys() {
         let m = trunk_recorder_plugin::describe::<RdioScanner>();
-        assert_eq!(m.system_overrides, ["server"]);
-        assert_eq!(m.site_overrides, ["apiKey", "systemId"], "a site can be a system of its own");
-        assert!(m.system_overrides.iter().all(|k| m.config.as_ref().unwrap()["properties"].get(k).is_some()));
+        assert!(m.system_overrides.is_empty());
+        assert_eq!(m.site_overrides, ["systemId"], "a site can be a system of its own");
+        let config = &m.config.as_ref().unwrap()["properties"];
+        assert!(config.get("server").is_some() && config.get("apiKey").is_some());
+        assert!(m.site_overrides.iter().all(|k| m.system_config.as_ref().unwrap()["properties"].get(k).is_some()));
     }
 
     /// Rdio Scanner's call upload: key "good" works.
@@ -230,7 +217,11 @@ mod tests {
     }
 
     fn hello(dir: &std::path::Path, server: &str, system: Value) -> HostMessage {
-        let mut h = testing::hello(dir, json!({ "server": server }));
+        hello_with_key(dir, server, "good", system)
+    }
+
+    fn hello_with_key(dir: &std::path::Path, server: &str, key: &str, system: Value) -> HostMessage {
+        let mut h = testing::hello(dir, json!({ "server": server, "apiKey": key }));
         h.systems[0].config = system;
         HostMessage::Hello(h)
     }
@@ -244,8 +235,7 @@ mod tests {
         call.call.talkgroup_description = "Fire Dispatch 1".into();
         call.call.src_list[0].tag = "E1".into();
         call.call.patched_talkgroups = vec![101, 202];
-        let out =
-            testing::run::<RdioScanner>([hello(&dir, server.url(), json!({ "apiKey": "good", "systemId": 11 })), HostMessage::CallConcluded(call.clone())]);
+        let out = testing::run::<RdioScanner>([hello(&dir, server.url(), json!({ "systemId": 11 })), HostMessage::CallConcluded(call.clone())]);
         assert!(out.ready(), "{:?}", out.messages);
         assert_eq!(out.results(), vec![(call.path.clone(), Outcome::Ok, String::new(), String::new())]);
         let r = &server.requests()[0];
@@ -274,8 +264,8 @@ mod tests {
     #[test]
     fn wav_without_an_encoder() {
         let (dir, server) = (testing::temp_dir("rdio"), rdio());
-        let mut h = testing::hello(&dir, json!({ "server": server.url() }));
-        h.systems[0].config = json!({ "apiKey": "good", "systemId": 1 });
+        let mut h = testing::hello(&dir, json!({ "server": server.url(), "apiKey": "good" }));
+        h.systems[0].config = json!({ "systemId": 1 });
         h.audio_formats = vec!["wav".into()];
         let mut call = testing::call(&dir, "sys1", 101);
         call.files.m4a = None;
@@ -292,12 +282,12 @@ mod tests {
         let (dir, server) = (testing::temp_dir("rdio-silent"), rdio());
         let mut silent = testing::call(&dir, "sys1", 101);
         (silent.call.call_length, silent.call.call_length_ms) = (0.0, 0);
-        let out = testing::run::<RdioScanner>([hello(&dir, server.url(), json!({ "apiKey": "good", "systemId": 1 })), HostMessage::CallConcluded(silent)]);
+        let out = testing::run::<RdioScanner>([hello(&dir, server.url(), json!({ "systemId": 1 })), HostMessage::CallConcluded(silent)]);
         assert_eq!(out.results()[0].1, Outcome::Skipped);
         assert!(server.requests().is_empty());
         let mut short = testing::call(&dir, "sys1", 102);
         (short.call.call_length, short.call.call_length_ms) = (0.0, 400);
-        let out = testing::run::<RdioScanner>([hello(&dir, server.url(), json!({ "apiKey": "good", "systemId": 1 })), HostMessage::CallConcluded(short)]);
+        let out = testing::run::<RdioScanner>([hello(&dir, server.url(), json!({ "systemId": 1 })), HostMessage::CallConcluded(short)]);
         assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
     }
 
@@ -305,7 +295,7 @@ mod tests {
     fn a_wrong_key_fails_without_retrying() {
         let (dir, server) = (testing::temp_dir("rdio"), rdio());
         let out = testing::run::<RdioScanner>([
-            hello(&dir, server.url(), json!({ "apiKey": "bad", "systemId": 1 })),
+            hello_with_key(&dir, server.url(), "bad", json!({ "systemId": 1 })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
         ]);
         let r = out.results();
@@ -320,14 +310,14 @@ mod tests {
     fn the_upload_address_and_a_web_page() {
         let (dir, server) = (testing::temp_dir("rdio"), rdio());
         let out = testing::run::<RdioScanner>([
-            hello(&dir, &format!("{}/api/call-upload/", server.url()), json!({ "apiKey": "good", "systemId": 1 })),
+            hello(&dir, &format!("{}/api/call-upload/", server.url()), json!({ "systemId": 1 })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
         ]);
         assert_eq!(out.results()[0].1, Outcome::Ok, "{:?}", out.results());
         assert_eq!(server.requests()[0].path, "/api/call-upload");
         let web = MockServer::start(|_: &Request| (200, "<!doctype html><html></html>".into()));
         let out = testing::run::<RdioScanner>([
-            hello(&dir, &format!("{}/scanner", web.url()), json!({ "apiKey": "good", "systemId": 1 })),
+            hello(&dir, &format!("{}/scanner", web.url()), json!({ "systemId": 1 })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
         ]);
         let r = out.results();
@@ -339,7 +329,7 @@ mod tests {
     fn talkgroup_filters() {
         let (dir, server) = (testing::temp_dir("rdio"), rdio());
         let out = testing::run::<RdioScanner>([
-            hello(&dir, server.url(), json!({ "apiKey": "good", "systemId": 1, "talkgroupMode": "only", "talkgroupAllow": ["1??"], "talkgroupDeny": [102] })),
+            hello(&dir, server.url(), json!({ "systemId": 1, "talkgroupMode": "only", "talkgroupAllow": ["1??"], "talkgroupDeny": [102] })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 101)),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 102)),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 1001)),
@@ -357,13 +347,13 @@ mod tests {
     fn talkgroups_chosen_in_the_menu() {
         let (dir, server) = (testing::temp_dir("rdio"), rdio());
         let out = testing::run::<RdioScanner>([
-            hello(&dir, server.url(), json!({ "apiKey": "good", "systemId": 1, "talkgroupMode": "allBut", "talkgroupDeny": ["100-199"] })),
+            hello(&dir, server.url(), json!({ "systemId": 1, "talkgroupMode": "allBut", "talkgroupDeny": ["100-199"] })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 150)),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 250)),
         ]);
         assert_eq!(out.results().iter().filter(|r| r.1 == Outcome::Ok).count(), 1);
         assert_eq!(String::from_utf8(server.requests()[0].form_field("talkgroup").unwrap()).unwrap(), "250");
-        let out = testing::run::<RdioScanner>([hello(&dir, server.url(), json!({ "apiKey": "good", "systemId": 1, "talkgroupMode": "only" }))]);
+        let out = testing::run::<RdioScanner>([hello(&dir, server.url(), json!({ "systemId": 1, "talkgroupMode": "only" }))]);
         assert_eq!(out.exit_code, EXIT_CONFIG);
         assert!(out.status().unwrap().1.contains("sys1's talkgroups: list the talkgroups"), "{:?}", out.status());
     }
@@ -372,7 +362,7 @@ mod tests {
     fn a_server_that_is_down_keeps_the_call_for_next_time() {
         let dir = testing::temp_dir("rdio");
         let out = testing::run::<RdioScanner>([
-            hello(&dir, "http://127.0.0.1:9", json!({ "apiKey": "good", "systemId": 1 })),
+            hello(&dir, "http://127.0.0.1:9", json!({ "systemId": 1 })),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 5)),
         ]);
         assert!(out.results().is_empty(), "{:?}", out.results());
@@ -382,75 +372,71 @@ mod tests {
     #[test]
     fn needs_a_server_and_a_system_id() {
         let dir = testing::temp_dir("rdio");
-        let out = testing::run::<RdioScanner>([hello(&dir, "", json!({ "apiKey": "good", "systemId": 1 }))]);
+        let out = testing::run::<RdioScanner>([hello(&dir, "", json!({ "systemId": 1 }))]);
         assert_eq!(out.exit_code, EXIT_CONFIG);
         assert!(out.status().unwrap().1.contains("web address"));
-        let out = testing::run::<RdioScanner>([hello(&dir, "http://x", json!({ "apiKey": "good" }))]);
+        let out = testing::run::<RdioScanner>([hello_with_key(&dir, "http://x", " ", json!({ "systemId": 1 }))]);
+        assert_eq!(out.exit_code, EXIT_CONFIG);
+        assert!(out.status().unwrap().1.contains("API key"), "{:?}", out.status());
+        let out = testing::run::<RdioScanner>([hello(&dir, "http://x", json!({}))]);
         assert_eq!(out.exit_code, EXIT_CONFIG);
         assert!(out.status().unwrap().1.contains("system ID"));
     }
 
-    /// A site with an Rdio Scanner system of its own: the calls it heard go there, whichever site's
-    /// copy was kept; those only the others heard, to the system's.
+    /// A site with an Rdio Scanner system of its own: the calls it heard go there (with the copy's
+    /// key), whichever site's copy was kept; those only the others heard, to the system's.
     #[test]
     fn a_site_of_its_own() {
         let dir = testing::temp_dir("rdio");
         // (The recorder sends each site's settings as the system's with what it sets again.)
         let run = |system: Value, south: Value, heard: &[(u32, &str)]| {
             let server = rdio();
-            let mut h = testing::hello(&dir, json!({ "server": server.url() }));
+            let mut h = testing::hello(&dir, json!({ "server": server.url(), "apiKey": "good" }));
             h.systems[0].config = system;
             h.systems[0].sites = vec![SiteInfo { id: 7, name: "north".into(), config: Value::Null }, SiteInfo { id: 8, name: "south".into(), config: south }];
             let mut call = testing::call(&dir, "sys1", 103);
             call.call.site = heard[0].1.into();
             call.call.copies = heard.iter().map(|&(site_id, site)| CallCopy { site_id, site: site.into(), ..Default::default() }).collect();
             let out = testing::run::<RdioScanner>([HostMessage::Hello(h), HostMessage::CallConcluded(call)]);
-            let mut ids: Vec<String> = server.requests().iter().filter_map(|r| r.form_field("system")).map(|v| String::from_utf8(v).unwrap()).collect();
+            let field = |n: &str| server.requests().iter().filter_map(|r| r.form_field(n)).map(|v| String::from_utf8(v).unwrap()).collect::<Vec<_>>();
+            assert!(field("key").iter().all(|k| k == "good"), "every upload with the copy's key");
+            let mut ids = field("system");
             ids.sort();
             (ids, out.results().into_iter().map(|r| r.1).collect::<Vec<_>>(), format!("{out:?}"))
         };
-        let system = json!({ "apiKey": "good", "systemId": 42 });
-        let south = json!({ "apiKey": "good", "systemId": 77 });
+        let system = json!({ "systemId": 42 });
+        let south = json!({ "systemId": 77 });
         assert_eq!(run(system.clone(), south.clone(), &[(7, "north"), (8, "south")]).0, ["42", "77"], "north has none of its own: the system's; south's own");
         assert_eq!(run(system.clone(), south.clone(), &[(8, "south")]).0, ["77"]);
         assert_eq!(run(system.clone(), south.clone(), &[(7, "north")]).0, ["42"]);
         // No system of the whole system's: only what south heard goes.
-        let only = json!({ "systemId": 42 });
+        let only = json!({});
         assert_eq!(run(only.clone(), south.clone(), &[(7, "north"), (8, "south")]).0, ["77"]);
         let (ids, results, _) = run(only, south, &[(7, "north")]);
         assert_eq!((ids, results), (Vec::<String>::new(), vec![Outcome::Skipped]));
-        // A site of its own needs its system ID and key.
-        assert!(run(system, json!({ "apiKey": "good" }), &[(8, "south")]).2.contains("site south"));
     }
 
-    /// A system can send its calls to a server of its own.
+    /// A system with no Rdio Scanner system ID isn't uploaded; the one with one is, to the copy's
+    /// server, named by its host.
     #[test]
-    fn a_system_overrides_the_server() {
-        let (dir, main, club) = (testing::temp_dir("rdio"), rdio(), rdio());
-        let mut h = testing::hello(&dir, json!({ "server": main.url() }));
-        h.systems[0].config = json!({ "apiKey": "good", "systemId": 1 });
-        h.systems.push(SystemInfo {
-            index: 1,
-            short_name: "sys2".into(),
-            kind: SystemKind::P25,
-            config: json!({ "apiKey": "good", "systemId": 2 }),
-            settings: json!({ "server": club.url() }),
-            ..Default::default()
-        });
+    fn a_system_without_a_system_id_is_skipped() {
+        let (dir, server) = (testing::temp_dir("rdio"), rdio());
+        let mut h = testing::hello(&dir, json!({ "server": server.url(), "apiKey": "good" }));
+        h.systems[0].config = json!({ "systemId": 1 });
+        h.systems.push(SystemInfo { index: 1, short_name: "sys2".into(), kind: SystemKind::P25, config: json!({}), ..Default::default() });
         let out = testing::run::<RdioScanner>([
             HostMessage::Hello(h),
             HostMessage::CallConcluded(testing::call(&dir, "sys1", 101)),
             HostMessage::CallConcluded(testing::call(&dir, "sys2", 202)),
         ]);
-        assert!(out.results().iter().all(|r| r.1 == Outcome::Ok), "{:?}", out.results());
-        let system = |s: &MockServer| s.requests().iter().map(|r| String::from_utf8(r.form_field("system").unwrap()).unwrap()).collect::<Vec<_>>();
-        assert_eq!(system(&main), ["1"]);
-        assert_eq!(system(&club), ["2"]);
-        // Each server has its own endpoint status.
-        let mut names: Vec<String> = out.metrics().last().unwrap().endpoints.iter().map(|e| e.name.clone()).collect();
-        let mut want = [main.url(), club.url()].map(|u| format!("Rdio Scanner at {}", host_of(u)));
-        names.sort();
-        want.sort();
-        assert_eq!(names, want);
+        assert!(out.ready(), "{:?}", out.messages);
+        let mut results: Vec<Outcome> = out.results().into_iter().map(|r| r.1).collect();
+        results.sort_by_key(|o| format!("{o:?}"));
+        assert_eq!(results, [Outcome::Ok, Outcome::Skipped]);
+        let systems: Vec<String> = server.requests().iter().map(|r| String::from_utf8(r.form_field("system").unwrap()).unwrap()).collect();
+        assert_eq!(systems, ["1"]);
+        assert!(!out.logs().iter().any(|(_, l)| l.contains("uploading sys2")), "{:?}", out.logs());
+        let names: Vec<String> = out.metrics().last().unwrap().endpoints.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, [format!("Rdio Scanner at {}", host_of(server.url()))]);
     }
 }
